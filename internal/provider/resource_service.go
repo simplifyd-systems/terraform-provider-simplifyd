@@ -48,6 +48,7 @@ type serviceModel struct {
 	Redis        *redisModel        `tfsdk:"redis"`
 	Kafka        *kafkaModel        `tfsdk:"kafka"`
 	MySQL        *mysqlModel        `tfsdk:"mysql"`
+	MySQLBackup  *mysqlBackupModel  `tfsdk:"mysql_backup"`
 	IPsecGateway *ipsecGatewayModel `tfsdk:"ipsec_gateway"`
 
 	Deploy types.Bool `tfsdk:"deploy"`
@@ -81,6 +82,13 @@ type mysqlModel struct {
 	Instances       types.Int64  `tfsdk:"instances"`
 	RouterInstances types.Int64  `tfsdk:"router_instances"`
 	Version         types.String `tfsdk:"version"`
+	RestoreBucket   types.String `tfsdk:"restore_bucket"`
+	RestorePath     types.String `tfsdk:"restore_path"`
+}
+
+type mysqlBackupModel struct {
+	Frequency     types.String `tfsdk:"frequency"`
+	BucketService types.String `tfsdk:"bucket_service"`
 }
 
 type kafkaModel struct {
@@ -258,6 +266,49 @@ func (r *serviceResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				MarkdownDescription: "MySQL server version. Defaults to the platform's current version.",
 				Optional:            true, Computed: true,
 			},
+			"restore_bucket": schema.StringAttribute{
+				MarkdownDescription: "Slug of an `s3_bucket` service holding a backup to seed this database " +
+					"from, in the same project and environment. Restoring is only possible when the " +
+					"database is created, which is why this lives in a block that forces replacement. " +
+					"Requires `restore_path`.",
+				Optional: true,
+			},
+			"restore_path": schema.StringAttribute{
+				MarkdownDescription: "Path to **one** backup inside that bucket, e.g. " +
+					"`/mysql/orders/2026-08-24T02-00-00Z`. Not the folder holding all backups: a path " +
+					"with no backup in it loads nothing and the database starts up empty rather than " +
+					"failing. Requires `restore_bucket`.",
+				Optional: true,
+			},
+		},
+	}
+	// Backups live outside the mysql block on purpose. Everything in that block
+	// forces replacement, and changing when a database is dumped must not
+	// recreate the database.
+	//
+	// Only the Simplifyd-bucket destination is exposed here. The API also accepts
+	// an external bucket with an access key pair, but Terraform would persist
+	// that secret in plaintext state — so it is deliberately not settable from
+	// this provider. Use the dashboard, CLI or API for an external bucket.
+	resp.Schema.Attributes["mysql_backup"] = schema.SingleNestedAttribute{
+		MarkdownDescription: "Scheduled backups for `type = \"mysql\"` services. Backups are periodic " +
+			"dumps, not continuous archiving: recovery points are the backups that have run, " +
+			"and there is no point-in-time recovery. Changes apply on the next deploy.",
+		Optional: true,
+		Attributes: map[string]schema.Attribute{
+			"frequency": schema.StringAttribute{
+				MarkdownDescription: "`daily` (02:00 UTC), `twice_daily` (02:00 and 14:00 UTC) or " +
+					"`weekly` (Sunday 02:00 UTC). Remove the block to turn backups off; " +
+					"backups already written are kept.",
+				Required:   true,
+				Validators: []validator.String{stringvalidator.OneOf("daily", "twice_daily", "weekly")},
+			},
+			"bucket_service": schema.StringAttribute{
+				MarkdownDescription: "Slug of a `s3_bucket` service to back up into. It must be in the " +
+					"same project and environment as the database. Its credentials are read at each " +
+					"run, so rotating them does not break backups.",
+				Required: true,
+			},
 		},
 	}
 	// Kafka has no update actions in the API at all: pool sizes, storage and
@@ -405,6 +456,18 @@ func (r *serviceResource) Create(ctx context.Context, req resource.CreateRequest
 			in.MySQL.Instances = int(plan.MySQL.Instances.ValueInt64())
 			in.MySQL.RouterInstances = int(plan.MySQL.RouterInstances.ValueInt64())
 			in.MySQL.Version = plan.MySQL.Version.ValueString()
+
+			bucket := plan.MySQL.RestoreBucket.ValueString()
+			path := plan.MySQL.RestorePath.ValueString()
+			if bucket != "" || path != "" {
+				if bucket == "" || path == "" {
+					resp.Diagnostics.AddError("Restoring a MySQL service",
+						"restore_bucket and restore_path must be set together: a bucket alone does not "+
+							"identify a backup, and a path alone has nowhere to read it from.")
+					return
+				}
+				in.MySQL.Restore = &cloud.MySQLRestoreInput{BucketSvcSlug: bucket, Path: path}
+			}
 		}
 	case cloud.ServiceTypeIPsecGateway:
 		in.IPsecGateway = &cloud.IPsecGatewayInput{}
@@ -425,6 +488,13 @@ func (r *serviceResource) Create(ctx context.Context, req resource.CreateRequest
 	}
 
 	// The create endpoint ignores `name` for the managed datastore types and
+	// Backups are configured after creation: the create call has no field for
+	// them, and the bucket must already exist to be referenced.
+	if diags := r.applyMySQLBackup(ctx, svcs, svc.Slug, nil, plan.MySQLBackup); diags.HasError() {
+		resp.Diagnostics.Append(diags...)
+		return
+	}
+
 	// stamps its own ("Kafka", "Postgres", "Redis", "MySQL"), so a configured name has to
 	// be applied as a follow-up patch or every plan afterwards shows drift.
 	if plan.Name.ValueString() != "" && svc.Name != plan.Name.ValueString() {
@@ -559,6 +629,42 @@ func (r *serviceResource) ImportState(ctx context.Context, req resource.ImportSt
 // so a single Terraform update can fan out into several calls. Passing a nil
 // prior means "apply everything that is set", which is what Create needs for
 // fields its POST body does not accept.
+// applyMySQLBackup pushes a backup configuration change, if there is one.
+//
+// Removing the block turns backups off. That clears the schedule and stored
+// credentials but never deletes backups already written — Terraform destroying
+// a schedule must not destroy the only copy of someone's data.
+func (r *serviceResource) applyMySQLBackup(
+	ctx context.Context,
+	svcs *cloud.ServicesClient,
+	slug string,
+	prior, plan *mysqlBackupModel,
+) diag.Diagnostics {
+	var diags diag.Diagnostics
+
+	if plan == nil && prior == nil {
+		return diags
+	}
+	if plan != nil && prior != nil &&
+		plan.Frequency.Equal(prior.Frequency) && plan.BucketService.Equal(prior.BucketService) {
+		return diags
+	}
+
+	in := cloud.MySQLBackupInput{}
+	if plan != nil {
+		in.Frequency = cloud.MySQLBackupFrequency(plan.Frequency.ValueString())
+		in.BucketSvcSlug = plan.BucketService.ValueString()
+	}
+
+	tflog.Debug(ctx, "configuring mysql backup", map[string]any{
+		"slug": slug, "frequency": string(in.Frequency),
+	})
+	if err := svcs.ConfigureMySQLBackup(ctx, slug, in); err != nil {
+		diags.AddError("Configuring MySQL backup", err.Error())
+	}
+	return diags
+}
+
 func (r *serviceResource) applyUpdates(
 	ctx context.Context,
 	svcs *cloud.ServicesClient,
@@ -566,6 +672,11 @@ func (r *serviceResource) applyUpdates(
 	prior, plan *serviceModel,
 ) diag.Diagnostics {
 	var diags diag.Diagnostics
+
+	diags.Append(r.applyMySQLBackup(ctx, svcs, slug, prior.MySQLBackup, plan.MySQLBackup)...)
+	if diags.HasError() {
+		return diags
+	}
 
 	send := func(in cloud.UpdateServiceInput) bool {
 		tflog.Debug(ctx, "patching service", map[string]any{"slug": slug, "action": in.Action})
@@ -781,6 +892,18 @@ func (r *serviceResource) apply(ctx context.Context, m *serviceModel, s scope, s
 	// zero-valued block for every type on every service, so a docker service
 	// comes back carrying an empty `kafka_svc` too. Populating from that would
 	// write a kafka block onto a docker service and force replacement.
+	if svc.MySQL != nil && svc.MySQL.Backup != nil && svc.MySQL.Backup.Frequency != "" {
+		// Only the bucket-service form is representable here; an external bucket
+		// configured elsewhere is left out of state rather than half-recorded,
+		// so a plan does not try to "fix" it into something this provider cannot
+		// express.
+		if svc.MySQL.Backup.BucketSvcSlug != "" {
+			m.MySQLBackup = &mysqlBackupModel{
+				Frequency:     types.StringValue(string(svc.MySQL.Backup.Frequency)),
+				BucketService: types.StringValue(svc.MySQL.Backup.BucketSvcSlug),
+			}
+		}
+	}
 	if svc.MySQL != nil && svc.Type == cloud.ServiceTypeMySQL {
 		// Populate even when the model has no block yet, for the same reason as
 		// Kafka: on import there is no prior config, and leaving it null makes
@@ -792,6 +915,12 @@ func (r *serviceResource) apply(ctx context.Context, m *serviceModel, s scope, s
 		m.MySQL.Instances = types.Int64Value(int64(svc.MySQL.Instances))
 		m.MySQL.RouterInstances = types.Int64Value(int64(svc.MySQL.RouterInstances))
 		m.MySQL.Version = types.StringValue(svc.MySQL.Version)
+		// Restore is a creation-time input, not observable state. The API reports
+		// what a service was seeded from, but writing it back here on import
+		// would make the next plan see a change on a field that cannot change.
+		if svc.MySQL.Restore != nil && !m.MySQL.RestoreBucket.IsNull() {
+			m.MySQL.RestorePath = types.StringValue(svc.MySQL.Restore.Path)
+		}
 	}
 	if svc.Kafka != nil && svc.Type == cloud.ServiceTypeKafka {
 		// Populate even when the model has no block yet: on import there is no

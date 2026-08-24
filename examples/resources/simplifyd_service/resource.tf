@@ -69,6 +69,44 @@ resource "simplifyd_service" "orders_db" {
   }
 }
 
+# Scheduled backups for MySQL, written to a bucket in the same environment.
+# Only the Simplifyd-bucket destination is settable from Terraform: an external
+# bucket needs an access key pair, which Terraform would keep in plaintext state.
+resource "simplifyd_service" "orders_backups" {
+  name = "orders-backups"
+  type = "s3_bucket"
+}
+
+resource "simplifyd_service" "orders_db_backed_up" {
+  name = "orders-db-backed-up"
+  type = "mysql"
+
+  mysql = {
+    instances  = 3
+    storage_gb = 20
+  }
+
+  mysql_backup = {
+    frequency      = "daily"
+    bucket_service = simplifyd_service.orders_backups.slug
+  }
+}
+
+# Restoring: creates a NEW database seeded from one backup. A database cannot be
+# restored in place, so this is a create-time input and changing it replaces the
+# resource.
+resource "simplifyd_service" "orders_db_restored" {
+  name = "orders-db-restored"
+  type = "mysql"
+
+  mysql = {
+    instances      = 3
+    storage_gb     = 20
+    restore_bucket = simplifyd_service.orders_backups.slug
+    restore_path   = "/mysql/orders/2026-08-24T02-00-00Z"
+  }
+}
+
 # Kafka in KRaft mode. Cluster mode splits brokers and controllers into separate
 # pools; every node is billed, and controllers carry a fixed 10 GB each.
 resource "simplifyd_service" "events" {

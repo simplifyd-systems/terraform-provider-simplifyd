@@ -84,6 +84,44 @@ resource "simplifyd_service" "orders_db" {
   }
 }
 
+# Scheduled backups for MySQL, written to a bucket in the same environment.
+# Only the Simplifyd-bucket destination is settable from Terraform: an external
+# bucket needs an access key pair, which Terraform would keep in plaintext state.
+resource "simplifyd_service" "orders_backups" {
+  name = "orders-backups"
+  type = "s3_bucket"
+}
+
+resource "simplifyd_service" "orders_db_backed_up" {
+  name = "orders-db-backed-up"
+  type = "mysql"
+
+  mysql = {
+    instances  = 3
+    storage_gb = 20
+  }
+
+  mysql_backup = {
+    frequency      = "daily"
+    bucket_service = simplifyd_service.orders_backups.slug
+  }
+}
+
+# Restoring: creates a NEW database seeded from one backup. A database cannot be
+# restored in place, so this is a create-time input and changing it replaces the
+# resource.
+resource "simplifyd_service" "orders_db_restored" {
+  name = "orders-db-restored"
+  type = "mysql"
+
+  mysql = {
+    instances      = 3
+    storage_gb     = 20
+    restore_bucket = simplifyd_service.orders_backups.slug
+    restore_path   = "/mysql/orders/2026-08-24T02-00-00Z"
+  }
+}
+
 # Kafka in KRaft mode. Cluster mode splits brokers and controllers into separate
 # pools; every node is billed, and controllers carry a fixed 10 GB each.
 resource "simplifyd_service" "events" {
@@ -127,6 +165,7 @@ resource "simplifyd_service" "vpn" {
 - `kafka` (Attributes) Configuration for `type = "kafka"` services. Changes force replacement. (see [below for nested schema](#nestedatt--kafka))
 - `memory` (Number) Memory allocation in MiB.
 - `mysql` (Attributes) Configuration for `type = "mysql"` services. Changes force replacement. (see [below for nested schema](#nestedatt--mysql))
+- `mysql_backup` (Attributes) Scheduled backups for `type = "mysql"` services. Backups are periodic dumps, not continuous archiving: recovery points are the backups that have run, and there is no point-in-time recovery. Changes apply on the next deploy. (see [below for nested schema](#nestedatt--mysql_backup))
 - `postgres` (Attributes) Configuration for `type = "postgres"` services. Changes force replacement. (see [below for nested schema](#nestedatt--postgres))
 - `redis` (Attributes) Configuration for `type = "redis"` services. Changes force replacement. (see [below for nested schema](#nestedatt--redis))
 - `replicas` (Number) Replica count.
@@ -184,9 +223,20 @@ Optional:
 Optional:
 
 - `instances` (Number) MySQL server count (Group Replication members). Defaults to 1, a single server with no high availability. Group Replication needs a majority to accept writes, so use an odd count — an even one costs a pod without buying failure tolerance.
+- `restore_bucket` (String) Slug of an `s3_bucket` service holding a backup to seed this database from, in the same project and environment. Restoring is only possible when the database is created, which is why this lives in a block that forces replacement. Requires `restore_path`.
+- `restore_path` (String) Path to **one** backup inside that bucket, e.g. `/mysql/orders/2026-08-24T02-00-00Z`. Not the folder holding all backups: a path with no backup in it loads nothing and the database starts up empty rather than failing. Requires `restore_bucket`.
 - `router_instances` (Number) MySQL Router count, defaulting to 1. Clients connect through the router, never to a server directly. Routers are ordinary pods and are billed as such, so a 3-server cluster with 1 router bills 4 pods.
 - `storage_gb` (Number) Volume size in GB, per server. Each server holds a full copy of the data, so a 3-server cluster at 20 GB provisions 60 GB. Routers are stateless.
 - `version` (String) MySQL server version. Defaults to the platform's current version.
+
+
+<a id="nestedatt--mysql_backup"></a>
+### Nested Schema for `mysql_backup`
+
+Required:
+
+- `bucket_service` (String) Slug of a `s3_bucket` service to back up into. It must be in the same project and environment as the database. Its credentials are read at each run, so rotating them does not break backups.
+- `frequency` (String) `daily` (02:00 UTC), `twice_daily` (02:00 and 14:00 UTC) or `weekly` (Sunday 02:00 UTC). Remove the block to turn backups off; backups already written are kept.
 
 
 <a id="nestedatt--postgres"></a>
