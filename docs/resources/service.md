@@ -71,6 +71,19 @@ resource "simplifyd_service" "reporting_db" {
   }
 }
 
+# MySQL as an InnoDB Cluster. Servers hold a full copy of the data each, and the
+# router is a separate billed pod — this cluster is 4 pods and 60 GB.
+resource "simplifyd_service" "orders_db" {
+  name = "orders-db"
+  type = "mysql"
+
+  mysql = {
+    instances        = 3
+    router_instances = 1
+    storage_gb       = 20
+  }
+}
+
 # Kafka in KRaft mode. Cluster mode splits brokers and controllers into separate
 # pools; every node is billed, and controllers carry a fixed 10 GB each.
 resource "simplifyd_service" "events" {
@@ -103,7 +116,7 @@ resource "simplifyd_service" "vpn" {
 ### Required
 
 - `name` (String) Service name.
-- `type` (String) Service type: `docker`, `postgres`, `redis`, `kafka`, `s3_bucket`, `http_gateway`, `ipsec_gateway`, or `zerodata_proxy`. Changing this forces replacement.
+- `type` (String) Service type: `docker`, `postgres`, `mysql`, `redis`, `kafka`, `s3_bucket`, `http_gateway`, `ipsec_gateway`, or `zerodata_proxy`. Changing this forces replacement.
 
 ### Optional
 
@@ -113,6 +126,7 @@ resource "simplifyd_service" "vpn" {
 - `ipsec_gateway` (Attributes) Configuration for `type = "ipsec_gateway"` services — a site-to-site VPN gateway. Tunnels are separate `simplifyd_ipsec_connection` resources. A gateway is billed per tunnel-minute rather than on compute, so `vcpus`, `memory` and `replicas` do not apply to it. (see [below for nested schema](#nestedatt--ipsec_gateway))
 - `kafka` (Attributes) Configuration for `type = "kafka"` services. Changes force replacement. (see [below for nested schema](#nestedatt--kafka))
 - `memory` (Number) Memory allocation in MiB.
+- `mysql` (Attributes) Configuration for `type = "mysql"` services. Changes force replacement. (see [below for nested schema](#nestedatt--mysql))
 - `postgres` (Attributes) Configuration for `type = "postgres"` services. Changes force replacement. (see [below for nested schema](#nestedatt--postgres))
 - `redis` (Attributes) Configuration for `type = "redis"` services. Changes force replacement. (see [below for nested schema](#nestedatt--redis))
 - `replicas` (Number) Replica count.
@@ -162,6 +176,17 @@ Optional:
 - `mode` (String) `standalone` (one node carrying both roles, for development) or `cluster` (separate broker and controller pools).
 - `storage_gb` (Number) Volume size in GB, per broker. Controllers get a fixed 10 GB each.
 - `version` (String) Kafka version. Defaults to the platform's current version.
+
+
+<a id="nestedatt--mysql"></a>
+### Nested Schema for `mysql`
+
+Optional:
+
+- `instances` (Number) MySQL server count (Group Replication members). Defaults to 1, a single server with no high availability. Group Replication needs a majority to accept writes, so use an odd count — an even one costs a pod without buying failure tolerance.
+- `router_instances` (Number) MySQL Router count, defaulting to 1. Clients connect through the router, never to a server directly. Routers are ordinary pods and are billed as such, so a 3-server cluster with 1 router bills 4 pods.
+- `storage_gb` (Number) Volume size in GB, per server. Each server holds a full copy of the data, so a 3-server cluster at 20 GB provisions 60 GB. Routers are stateless.
+- `version` (String) MySQL server version. Defaults to the platform's current version.
 
 
 <a id="nestedatt--postgres"></a>

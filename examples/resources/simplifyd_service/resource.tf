@@ -56,6 +56,19 @@ resource "simplifyd_service" "reporting_db" {
   }
 }
 
+# MySQL as an InnoDB Cluster. Servers hold a full copy of the data each, and the
+# router is a separate billed pod — this cluster is 4 pods and 60 GB.
+resource "simplifyd_service" "orders_db" {
+  name = "orders-db"
+  type = "mysql"
+
+  mysql = {
+    instances        = 3
+    router_instances = 1
+    storage_gb       = 20
+  }
+}
+
 # Kafka in KRaft mode. Cluster mode splits brokers and controllers into separate
 # pools; every node is billed, and controllers carry a fixed 10 GB each.
 resource "simplifyd_service" "events" {

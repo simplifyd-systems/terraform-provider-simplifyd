@@ -47,6 +47,7 @@ type serviceModel struct {
 	Postgres     *postgresModel     `tfsdk:"postgres"`
 	Redis        *redisModel        `tfsdk:"redis"`
 	Kafka        *kafkaModel        `tfsdk:"kafka"`
+	MySQL        *mysqlModel        `tfsdk:"mysql"`
 	IPsecGateway *ipsecGatewayModel `tfsdk:"ipsec_gateway"`
 
 	Deploy types.Bool `tfsdk:"deploy"`
@@ -73,6 +74,13 @@ type redisModel struct {
 	StorageGB types.Int64  `tfsdk:"storage_gb"`
 	Mode      types.String `tfsdk:"mode"`
 	Replicas  types.Int64  `tfsdk:"replicas"`
+}
+
+type mysqlModel struct {
+	StorageGB       types.Int64  `tfsdk:"storage_gb"`
+	Instances       types.Int64  `tfsdk:"instances"`
+	RouterInstances types.Int64  `tfsdk:"router_instances"`
+	Version         types.String `tfsdk:"version"`
 }
 
 type kafkaModel struct {
@@ -113,12 +121,13 @@ func (r *serviceResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				Required:            true,
 			},
 			"type": schema.StringAttribute{
-				MarkdownDescription: "Service type: `docker`, `postgres`, `redis`, `kafka`, `s3_bucket`, " +
-					"`http_gateway`, `ipsec_gateway`, or `zerodata_proxy`. Changing this forces replacement.",
+				MarkdownDescription: "Service type: `docker`, `postgres`, `mysql`, `redis`, `kafka`, " +
+					"`s3_bucket`, `http_gateway`, `ipsec_gateway`, or `zerodata_proxy`. " +
+					"Changing this forces replacement.",
 				Required:      true,
 				PlanModifiers: replaceStr,
 				Validators: []validator.String{
-					stringvalidator.OneOf("docker", "postgres", "redis", "kafka", "s3_bucket",
+					stringvalidator.OneOf("docker", "postgres", "mysql", "redis", "kafka", "s3_bucket",
 						"http_gateway", "ipsec_gateway", "zerodata_proxy"),
 				},
 			},
@@ -211,6 +220,44 @@ func (r *serviceResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				Validators:          []validator.String{stringvalidator.OneOf("standalone", "replication", "cluster")},
 			},
 			"replicas": schema.Int64Attribute{MarkdownDescription: "Redis replica count.", Optional: true, Computed: true},
+		},
+	}
+	// MySQL, like Kafka, has no update actions in the API: the reconciler will
+	// apply a changed instance count if one arrives, but nothing here can send
+	// one, and storage is immutable on a live cluster while a version change
+	// needs a rolling upgrade the platform does not perform implicitly. So every
+	// attribute forces replacement rather than silently diverging from what is
+	// actually running.
+	resp.Schema.Attributes["mysql"] = schema.SingleNestedAttribute{
+		MarkdownDescription: "Configuration for `type = \"mysql\"` services. Changes force replacement.",
+		Optional:            true,
+		PlanModifiers: []planmodifier.Object{
+			fillNullChildrenFromState{},
+			objectplanmodifier.RequiresReplace(),
+		},
+		Attributes: map[string]schema.Attribute{
+			"storage_gb": schema.Int64Attribute{
+				MarkdownDescription: "Volume size in GB, per server. Each server holds a full copy of " +
+					"the data, so a 3-server cluster at 20 GB provisions 60 GB. Routers are stateless.",
+				Optional: true, Computed: true,
+			},
+			"instances": schema.Int64Attribute{
+				MarkdownDescription: "MySQL server count (Group Replication members). Defaults to 1, " +
+					"a single server with no high availability. Group Replication needs a majority to " +
+					"accept writes, so use an odd count — an even one costs a pod without buying " +
+					"failure tolerance.",
+				Optional: true, Computed: true,
+			},
+			"router_instances": schema.Int64Attribute{
+				MarkdownDescription: "MySQL Router count, defaulting to 1. Clients connect through the " +
+					"router, never to a server directly. Routers are ordinary pods and are billed as " +
+					"such, so a 3-server cluster with 1 router bills 4 pods.",
+				Optional: true, Computed: true,
+			},
+			"version": schema.StringAttribute{
+				MarkdownDescription: "MySQL server version. Defaults to the platform's current version.",
+				Optional:            true, Computed: true,
+			},
 		},
 	}
 	// Kafka has no update actions in the API at all: pool sizes, storage and
@@ -351,6 +398,14 @@ func (r *serviceResource) Create(ctx context.Context, req resource.CreateRequest
 			in.Kafka.Controllers = int(plan.Kafka.Controllers.ValueInt64())
 			in.Kafka.Version = plan.Kafka.Version.ValueString()
 		}
+	case cloud.ServiceTypeMySQL:
+		in.MySQL = &cloud.MySQLInput{}
+		if plan.MySQL != nil {
+			in.MySQL.StorageGB = uint64(plan.MySQL.StorageGB.ValueInt64())
+			in.MySQL.Instances = int(plan.MySQL.Instances.ValueInt64())
+			in.MySQL.RouterInstances = int(plan.MySQL.RouterInstances.ValueInt64())
+			in.MySQL.Version = plan.MySQL.Version.ValueString()
+		}
 	case cloud.ServiceTypeIPsecGateway:
 		in.IPsecGateway = &cloud.IPsecGatewayInput{}
 		if plan.IPsecGateway != nil {
@@ -370,7 +425,7 @@ func (r *serviceResource) Create(ctx context.Context, req resource.CreateRequest
 	}
 
 	// The create endpoint ignores `name` for the managed datastore types and
-	// stamps its own ("Kafka", "Postgres", "Redis"), so a configured name has to
+	// stamps its own ("Kafka", "Postgres", "Redis", "MySQL"), so a configured name has to
 	// be applied as a follow-up patch or every plan afterwards shows drift.
 	if plan.Name.ValueString() != "" && svc.Name != plan.Name.ValueString() {
 		if _, err := svcs.Update(ctx, svc.Slug, cloud.UpdateServiceInput{
@@ -657,7 +712,7 @@ func (r *serviceResource) deploy(ctx context.Context, svcs *cloud.ServicesClient
 			diags.AddError("Timed out waiting for deployment",
 				fmt.Sprintf("Deployment %s for service %s did not reach a terminal status within %s. "+
 					"The service may still be starting, but the platform never reported a status for "+
-					"this rollout — for an operator-backed type (kafka, redis) that usually means the "+
+					"this rollout — for an operator-backed type (kafka, redis, mysql) that usually means the "+
 					"upstream operator is not installed or not healthy in the target cluster. "+
 					"Check the service in the Simplifyd dashboard, and set `deploy = false` on this "+
 					"resource if you want Terraform to stage changes without waiting.",
@@ -726,6 +781,18 @@ func (r *serviceResource) apply(ctx context.Context, m *serviceModel, s scope, s
 	// zero-valued block for every type on every service, so a docker service
 	// comes back carrying an empty `kafka_svc` too. Populating from that would
 	// write a kafka block onto a docker service and force replacement.
+	if svc.MySQL != nil && svc.Type == cloud.ServiceTypeMySQL {
+		// Populate even when the model has no block yet, for the same reason as
+		// Kafka: on import there is no prior config, and leaving it null makes
+		// the next plan replace a perfectly healthy cluster.
+		if m.MySQL == nil {
+			m.MySQL = &mysqlModel{}
+		}
+		m.MySQL.StorageGB = types.Int64Value(int64(svc.MySQL.StorageGB))
+		m.MySQL.Instances = types.Int64Value(int64(svc.MySQL.Instances))
+		m.MySQL.RouterInstances = types.Int64Value(int64(svc.MySQL.RouterInstances))
+		m.MySQL.Version = types.StringValue(svc.MySQL.Version)
+	}
 	if svc.Kafka != nil && svc.Type == cloud.ServiceTypeKafka {
 		// Populate even when the model has no block yet: on import there is no
 		// prior config, and leaving it null makes the next plan replace a
