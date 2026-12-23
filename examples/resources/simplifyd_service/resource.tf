@@ -103,7 +103,7 @@ resource "simplifyd_service" "orders_db_restored" {
     instances      = 3
     storage_gb     = 20
     restore_bucket = simplifyd_service.orders_backups.slug
-    restore_path   = "/mysql/orders/2026-08-24T02-00-00Z"
+    restore_path   = "mysql-3f9a1c5e7b2d4f608a1c-scheduled261223020000"
   }
 }
 

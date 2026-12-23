@@ -118,7 +118,7 @@ resource "simplifyd_service" "orders_db_restored" {
     instances      = 3
     storage_gb     = 20
     restore_bucket = simplifyd_service.orders_backups.slug
-    restore_path   = "/mysql/orders/2026-08-24T02-00-00Z"
+    restore_path   = "mysql-3f9a1c5e7b2d4f608a1c-scheduled261223020000"
   }
 }
 
@@ -224,7 +224,7 @@ Optional:
 
 - `instances` (Number) MySQL server count (Group Replication members). Defaults to 1, a single server with no high availability. Group Replication needs a majority to accept writes, so use an odd count — an even one costs a pod without buying failure tolerance.
 - `restore_bucket` (String) Slug of an `s3_bucket` service holding a backup to seed this database from, in the same project and environment. Restoring is only possible when the database is created, which is why this lives in a block that forces replacement. Requires `restore_path`.
-- `restore_path` (String) Path to **one** backup inside that bucket, e.g. `/mysql/orders/2026-08-24T02-00-00Z`. Not the folder holding all backups: a path with no backup in it loads nothing and the database starts up empty rather than failing. Requires `restore_bucket`.
+- `restore_path` (String) Path to **one** backup inside that bucket, e.g. `mysql-3f9a1c5e7b2d4f608a1c-scheduled261223020000`. Each scheduled backup is a folder at the top level of the bucket, and its name ends with the UTC date and time it started. If there is no backup at that path, the new database does not start. Requires `restore_bucket`.
 - `router_instances` (Number) MySQL Router count, defaulting to 1. Clients connect through the router, never to a server directly. Routers are ordinary pods and are billed as such, so a 3-server cluster with 1 router bills 4 pods.
 - `storage_gb` (Number) Volume size in GB, per server. Each server holds a full copy of the data, so a 3-server cluster at 20 GB provisions 60 GB. Routers are stateless.
 - `version` (String) MySQL server version. Defaults to the platform's current version.

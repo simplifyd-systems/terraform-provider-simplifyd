@@ -275,9 +275,10 @@ func (r *serviceResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 			},
 			"restore_path": schema.StringAttribute{
 				MarkdownDescription: "Path to **one** backup inside that bucket, e.g. " +
-					"`/mysql/orders/2026-08-24T02-00-00Z`. Not the folder holding all backups: a path " +
-					"with no backup in it loads nothing and the database starts up empty rather than " +
-					"failing. Requires `restore_bucket`.",
+					"`mysql-3f9a1c5e7b2d4f608a1c-scheduled261223020000`. Each scheduled backup is a " +
+					"folder at the top level of the bucket, and its name ends with the UTC date and time " +
+					"it started. If there is no backup at that path, the new database does not start. " +
+					"Requires `restore_bucket`.",
 				Optional: true,
 			},
 		},
